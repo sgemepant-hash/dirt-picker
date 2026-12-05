@@ -27,6 +27,5 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           TARGET_USERNAME: ${{ secrets.TARGET_USERNAME }}
-          IG_USER: ${{ secrets.IG_USER }}
-          IG_PASS: ${{ secrets.IG_PASS }}
+          IG_SESSIONID: ${{ secrets.IG_SESSIONID }}
         run: python ig_links.py
