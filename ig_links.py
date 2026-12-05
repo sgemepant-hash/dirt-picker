@@ -6,9 +6,10 @@ from playwright.sync_api import sync_playwright
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
-TARGET_USERNAME = os.environ["TARGET_USERNAME"].strip()
-IG_USER = os.environ.get("IG_USER", "").strip()
-IG_PASS = os.environ.get("IG_PASS", "").strip()
+MAX_LINKS_PER_ACCOUNT = 12
+
+RAW_USERNAMES = os.environ.get("TARGET_USERNAMES") or os.environ.get("TARGET_USERNAME", "")
+USERNAMES = [u.strip().lstrip("@") for u in RAW_USERNAMES.split(",") if u.strip()]
 
 def send_message(text):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
@@ -29,26 +30,94 @@ def send_message(text):
             print(f"Telegram error: {res.text}")
             break
 
-def send_debug_photo(photo_path, caption):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
-    with open(photo_path, "rb") as img:
-        requests.post(url, data={"chat_id": CHAT_ID, "caption": caption[:1024]}, files={"photo": img})
-
-def main():
-    if not IG_USER or not IG_PASS:
-        print("ERROR: IG_USER or IG_PASS secret is missing or empty!")
-        return
-
+def scrape_preview_12(context, username):
     video_links = []
     seen = set()
 
     def add_shortcode(code):
+        if len(video_links) >= MAX_LINKS_PER_ACCOUNT:
+            return
         if not code or len(code) < 5:
             return
         full_url = f"https://www.instagram.com/reel/{code}/"
         if full_url not in seen:
             seen.add(full_url)
             video_links.append(full_url)
+
+    page = context.new_page()
+    page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+
+    # Sniff initial public JSON response (web_profile_info / graphql)
+    def handle_response(response):
+        if len(video_links) >= MAX_LINKS_PER_ACCOUNT:
+            return
+        try:
+            url = response.url
+            if any(k in url for k in ["graphql", "/api/v1/feed/", "/api/v1/clips/", "web_profile_info"]):
+                text = response.text()
+                for match in re.finditer(r'"code"\s*:\s*"([A-Za-z0-9_-]{8,15})"', text):
+                    add_shortcode(match.group(1))
+                for match in re.finditer(r'"shortcode"\s*:\s*"([A-Za-z0-9_-]{8,15})"', text):
+                    add_shortcode(match.group(1))
+        except Exception:
+            pass
+
+    page.on("response", handle_response)
+
+    # Check main profile grid first, then /reels/ only if fewer than 12 were found
+    for tab_url in [
+        f"https://www.instagram.com/{username}/",
+        f"https://www.instagram.com/{username}/reels/"
+    ]:
+        if len(video_links) >= MAX_LINKS_PER_ACCOUNT:
+            break
+
+        print(f"[@{username}] Loading no-login preview: {tab_url}")
+        page.goto(tab_url, wait_until="domcontentloaded")
+        page.wait_for_timeout(4500)
+
+        # Close cookie banner or login popup if it covers the grid
+        for selector in [
+            'button:has-text("Allow all cookies")',
+            'button:has-text("Decline optional cookies")',
+            'div[role="dialog"] svg[aria-label="Close"]',
+            '[aria-label="Close"]'
+        ]:
+            el = page.locator(selector)
+            if el.count() > 0:
+                try:
+                    el.first.click(timeout=1000)
+                    page.wait_for_timeout(500)
+                except Exception:
+                    pass
+
+        if "accounts/login" in page.url:
+            print(f"[@{username}] Redirected to login on {tab_url}.")
+            continue
+
+        # Grab visible preview grid links in DOM order
+        hrefs = page.eval_on_selector_all(
+            'a[href*="/reel/"], a[href*="/p/"]',
+            "els => els.map(e => e.getAttribute('href'))"
+        )
+        for href in hrefs:
+            if len(video_links) >= MAX_LINKS_PER_ACCOUNT:
+                break
+            if href and ("/reel/" in href or "/p/" in href):
+                clean_path = href.split("?")[0]
+                parts = [part for part in clean_path.split("/") if part]
+                if parts:
+                    add_shortcode(parts[-1])
+
+    page.close()
+    return video_links[:MAX_LINKS_PER_ACCOUNT]
+
+def main():
+    if not USERNAMES:
+        print("ERROR: No usernames found in TARGET_USERNAMES!")
+        return
+
+    print(f"Grabbing top {MAX_LINKS_PER_ACCOUNT} preview links for {len(USERNAMES)} accounts...")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -60,106 +129,30 @@ def main():
             viewport={"width": 1280, "height": 1400},
             locale="en-US"
         )
-        page = context.new_page()
-        page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
 
-        # Intercept Instagram's internal GraphQL / API feed responses directly
-        def handle_response(response):
-            try:
-                url = response.url
-                if any(k in url for k in ["graphql", "/api/v1/feed/", "/api/v1/clips/", "web_profile_info"]):
-                    text = response.text()
-                    # Extract video post shortcodes from JSON payloads
-                    for match in re.finditer(r'"code"\s*:\s*"([A-Za-z0-9_-]{8,15})"', text):
-                        add_shortcode(match.group(1))
-                    for match in re.finditer(r'"shortcode"\s*:\s*"([A-Za-z0-9_-]{8,15})"', text):
-                        add_shortcode(match.group(1))
-            except Exception:
-                pass
+        for acc_idx, username in enumerate(USERNAMES, start=1):
+            print(f"\n--- Account {acc_idx}/{len(USERNAMES)}: @{username} ---")
+            links = scrape_preview_12(context, username)
 
-        page.on("response", handle_response)
+            if not links:
+                print(f"[@{username}] 0 links found.")
+                send_message(f"⚠️ @{username}: 0 preview links found.")
+                continue
 
-        print(f"Logging in as {IG_USER}...")
-        page.goto("https://www.instagram.com/accounts/login/", wait_until="domcontentloaded")
-        page.wait_for_timeout(5000)
+            send_message(f"📂 @{username} ({len(links)} links):")
+            time.sleep(1.2)
 
-        for btn_text in ["Allow all cookies", "Accept All", "Decline optional cookies", "Only allow essential cookies"]:
-            btn = page.locator(f'button:has-text("{btn_text}")')
-            if btn.count() > 0:
-                btn.first.click()
-                page.wait_for_timeout(1500)
-                break
+            for idx, link in enumerate(links, start=1):
+                send_message(link)
+                print(f"[@{username}] Sent ({idx}/{len(links)}): {link}")
+                time.sleep(1.2)
 
-        user_input = page.locator('input[name="username"], input[name="email"], input[type="text"]').first
-        pass_input = page.locator('input[name="password"], input[name="pass"], input[type="password"]').first
-
-        user_input.fill(IG_USER)
-        pass_input.fill(IG_PASS)
-        pass_input.press("Enter")
-        page.wait_for_timeout(8000)
-
-        print(f"Post-login URL: {page.url}")
-
-        # Dismiss "Save your login info?" if shown
-        not_now = page.locator('button:has-text("Not Now"), div[role="button"]:has-text("Not Now")')
-        if not_now.count() > 0:
-            not_now.first.click()
-            page.wait_for_timeout(2000)
-
-        # Open main profile page (captures all posts + Reels via API interception)
-        profile_url = f"https://www.instagram.com/{TARGET_USERNAME}/"
-        print(f"Opening {profile_url}...")
-        page.goto(profile_url, wait_until="domcontentloaded")
-        page.wait_for_timeout(6000)
-
-        # Scroll down to trigger all GraphQL pagination calls
-        unchanged_scrolls = 0
-        last_count = 0
-
-        while unchanged_scrolls < 8:
-            # Also grab any visible <a> hrefs in the DOM as a backup
-            hrefs = page.eval_on_selector_all(
-                'a[href*="/reel/"], a[href*="/p/"]',
-                "els => els.map(e => e.getAttribute('href'))"
-            )
-            for href in hrefs:
-                if href and ("/reel/" in href or "/p/" in href):
-                    clean_path = href.split("?")[0]
-                    parts = [part for part in clean_path.split("/") if part]
-                    if parts:
-                        add_shortcode(parts[-1])
-
-            current_count = len(video_links)
-            print(f"Collected {current_count} links so far...")
-
-            if current_count == last_count:
-                unchanged_scrolls += 1
-                page.evaluate("window.scrollBy(0, -500)")
-                page.wait_for_timeout(1000)
-            else:
-                unchanged_scrolls = 0
-                last_count = current_count
-
-            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            page.keyboard.press("End")
-            page.wait_for_timeout(4000)
-
-        if not video_links:
-            print(f"Still 0 links. Current URL: {page.url} | Title: {page.title()}")
-            page.screenshot(path="debug.png")
-            send_debug_photo("debug.png", f"0 links found.\nURL: {page.url}\nTitle: {page.title()}")
-            browser.close()
-            return
+            if acc_idx < len(USERNAMES):
+                time.sleep(5)
 
         browser.close()
 
-    print(f"Sending {len(video_links)} links individually to Telegram...")
-    for idx, link in enumerate(video_links, start=1):
-        send_message(link)
-        print(f"Sent ({idx}/{len(video_links)}): {link}")
-        time.sleep(1.2)
-
-    print("Done! All links sent individually to Telegram.")
+    print("\nDone! All 8 accounts processed.")
 
 if __name__ == "__main__":
     main()
