@@ -1,10 +1,7 @@
 name: Grab Instagram Video Links
 
 on:
-  workflow_dispatch:  # Lets you trigger it manually with a button click
-  # Uncomment the two lines below if you also want it to run automatically every Sunday at midnight UTC:
-  # schedule:
-  #   - cron: '0 0 * * 0'
+  workflow_dispatch:
 
 jobs:
   run-scraper:
@@ -20,12 +17,15 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install instaloader requests
+        run: |
+          pip install playwright requests
+          playwright install chromium
 
       - name: Run link grabber
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           TARGET_USERNAME: ${{ secrets.TARGET_USERNAME }}
-          IG_SESSIONID: ${{ secrets.IG_SESSIONID }}
+          IG_USER: ${{ secrets.IG_USER }}
+          IG_PASS: ${{ secrets.IG_PASS }}
         run: python ig_links.py
