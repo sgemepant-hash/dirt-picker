@@ -1,5 +1,6 @@
 import os
 import re
+import subprocess
 import time
 import requests
 from playwright.sync_api import sync_playwright
@@ -10,6 +11,13 @@ MAX_LINKS_PER_ACCOUNT = 12
 
 RAW_USERNAMES = os.environ.get("TARGET_USERNAMES") or os.environ.get("TARGET_USERNAME", "")
 USERNAMES = [u.strip().lstrip("@") for u in RAW_USERNAMES.split(",") if u.strip()]
+
+def rotate_warp():
+    print("Rotating Cloudflare WARP IP...")
+    subprocess.run(["warp-cli", "--accept-tos", "disconnect"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(2)
+    subprocess.run(["warp-cli", "--accept-tos", "connect"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(5)
 
 def send_message(text):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
@@ -30,7 +38,7 @@ def send_message(text):
             print(f"Telegram error: {res.text}")
             break
 
-def scrape_preview_12(context, username):
+def scrape_preview_12(browser, username):
     video_links = []
     seen = set()
 
@@ -44,6 +52,12 @@ def scrape_preview_12(context, username):
             seen.add(full_url)
             video_links.append(full_url)
 
+    # Fresh isolated browser context per account so cookies/storage don't carry over
+    context = browser.new_context(
+        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        viewport={"width": 1280, "height": 1400},
+        locale="en-US"
+    )
     page = context.new_page()
     page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
 
@@ -105,7 +119,7 @@ def scrape_preview_12(context, username):
                 if parts:
                     add_shortcode(parts[-1])
 
-    page.close()
+    context.close()
     return video_links[:MAX_LINKS_PER_ACCOUNT]
 
 def main():
@@ -113,7 +127,7 @@ def main():
         print("ERROR: No usernames found in TARGET_USERNAMES!")
         return
 
-    print(f"Grabbing top {MAX_LINKS_PER_ACCOUNT} preview links for {len(USERNAMES)} accounts via WARP proxy...")
+    print(f"Grabbing top {MAX_LINKS_PER_ACCOUNT} preview links for {len(USERNAMES)} accounts...")
     total_sent = 0
 
     with sync_playwright() as p:
@@ -122,18 +136,22 @@ def main():
             proxy={"server": "socks5://127.0.0.1:40000"},
             args=["--disable-blink-features=AutomationControlled"]
         )
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            viewport={"width": 1280, "height": 1400},
-            locale="en-US"
-        )
 
         for acc_idx, username in enumerate(USERNAMES, start=1):
             print(f"\n--- Account {acc_idx}/{len(USERNAMES)}: @{username} ---")
-            links = scrape_preview_12(context, username)
+            if acc_idx > 1:
+                rotate_warp()
+
+            links = scrape_preview_12(browser, username)
+
+            # One automatic retry with a fresh WARP IP if Instagram threw a login redirect
+            if not links:
+                print(f"[@{username}] 0 links on first try—rotating WARP and retrying once...")
+                rotate_warp()
+                links = scrape_preview_12(browser, username)
 
             if not links:
-                print(f"[@{username}] 0 links found.")
+                print(f"[@{username}] 0 links found after retry.")
                 send_message(f"⚠️ @{username}: 0 preview links found.")
                 continue
 
@@ -146,9 +164,6 @@ def main():
                 print(f"[@{username}] Sent ({idx}/{len(links)}): {link}")
                 time.sleep(1.2)
 
-            if acc_idx < len(USERNAMES):
-                time.sleep(5)
-
         browser.close()
 
     send_message(f"✅ Finished: {total_sent}/{len(USERNAMES) * MAX_LINKS_PER_ACCOUNT} links delivered across {len(USERNAMES)} accounts.")
@@ -156,4 +171,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
