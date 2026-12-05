@@ -47,7 +47,6 @@ def scrape_preview_12(context, username):
     page = context.new_page()
     page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
 
-    # Sniff initial public JSON response (web_profile_info / graphql)
     def handle_response(response):
         if len(video_links) >= MAX_LINKS_PER_ACCOUNT:
             return
@@ -64,7 +63,6 @@ def scrape_preview_12(context, username):
 
     page.on("response", handle_response)
 
-    # Check main profile grid first, then /reels/ only if fewer than 12 were found
     for tab_url in [
         f"https://www.instagram.com/{username}/",
         f"https://www.instagram.com/{username}/reels/"
@@ -76,7 +74,6 @@ def scrape_preview_12(context, username):
         page.goto(tab_url, wait_until="domcontentloaded")
         page.wait_for_timeout(4500)
 
-        # Close cookie banner or login popup if it covers the grid
         for selector in [
             'button:has-text("Allow all cookies")',
             'button:has-text("Decline optional cookies")',
@@ -95,7 +92,6 @@ def scrape_preview_12(context, username):
             print(f"[@{username}] Redirected to login on {tab_url}.")
             continue
 
-        # Grab visible preview grid links in DOM order
         hrefs = page.eval_on_selector_all(
             'a[href*="/reel/"], a[href*="/p/"]',
             "els => els.map(e => e.getAttribute('href'))"
@@ -117,11 +113,13 @@ def main():
         print("ERROR: No usernames found in TARGET_USERNAMES!")
         return
 
-    print(f"Grabbing top {MAX_LINKS_PER_ACCOUNT} preview links for {len(USERNAMES)} accounts...")
+    print(f"Grabbing top {MAX_LINKS_PER_ACCOUNT} preview links for {len(USERNAMES)} accounts via WARP proxy...")
+    total_sent = 0
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
+            proxy={"server": "socks5://127.0.0.1:40000"},
             args=["--disable-blink-features=AutomationControlled"]
         )
         context = browser.new_context(
@@ -144,6 +142,7 @@ def main():
 
             for idx, link in enumerate(links, start=1):
                 send_message(link)
+                total_sent += 1
                 print(f"[@{username}] Sent ({idx}/{len(links)}): {link}")
                 time.sleep(1.2)
 
@@ -152,7 +151,9 @@ def main():
 
         browser.close()
 
+    send_message(f"✅ Finished: {total_sent}/{len(USERNAMES) * MAX_LINKS_PER_ACCOUNT} links delivered across {len(USERNAMES)} accounts.")
     print("\nDone! All 8 accounts processed.")
 
 if __name__ == "__main__":
     main()
+    
