@@ -6,8 +6,7 @@ import instaloader
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 TARGET_USERNAME = os.environ["TARGET_USERNAME"]
-IG_USER = os.environ.get("IG_USER", "")
-IG_PASS = os.environ.get("IG_PASS", "")
+IG_SESSIONID = os.environ.get("IG_SESSIONID", "")
 
 def send_message(text):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
@@ -23,9 +22,14 @@ def send_message(text):
 def main():
     L = instaloader.Instaloader()
 
-    if IG_USER and IG_PASS:
-        print(f"Logging in as {IG_USER}...")
-        L.login(IG_USER, IG_PASS)
+    if IG_SESSIONID:
+        print("Injecting Instagram session cookie...")
+        L.context._session.cookies.set(
+            "sessionid",
+            IG_SESSIONID,
+            domain=".instagram.com",
+            path="/"
+        )
 
     print(f"Scanning @{TARGET_USERNAME}...")
     profile = instaloader.Profile.from_username(L.context, TARGET_USERNAME)
@@ -36,10 +40,10 @@ def main():
             link = f"https://www.instagram.com/reel/{post.shortcode}/"
             video_links.append(link)
             print(f"Grabbed ({len(video_links)}): {link}")
-            time.sleep(1.5)  # Slightly slower delay to reduce datacenter IP rate-limits
+            time.sleep(2)  # Safer delay for cloud IPs
 
     if not video_links:
-        print("No videos found. Instagram likely blocked the unauthenticated datacenter IP—add IG_USER and IG_PASS secrets.")
+        print("No videos found.")
         return
 
     print(f"Sending {len(video_links)} links to Telegram...")
