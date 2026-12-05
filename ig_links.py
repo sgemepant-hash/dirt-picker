@@ -20,44 +20,75 @@ def send_message(text):
     if res.status_code != 200:
         print(f"Telegram error: {res.text}")
 
+def send_debug_photo(photo_path, caption):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+    with open(photo_path, "rb") as img:
+        requests.post(url, data={"chat_id": CHAT_ID, "caption": caption}, files={"photo": img})
+
 def main():
+    if not IG_USER or not IG_PASS:
+        print("ERROR: IG_USER or IG_PASS secret is missing or empty!")
+        return
+
     video_links = set()
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"]
+        )
         context = browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            viewport={"width": 1280, "height": 900}
+            viewport={"width": 1280, "height": 900},
+            locale="en-US"
         )
         page = context.new_page()
+        page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
 
-        # Log in natively from GitHub's IP so the session isn't flagged for an IP jump
-        if IG_USER and IG_PASS:
-            print(f"Logging in as {IG_USER}...")
-            page.goto("https://www.instagram.com/accounts/login/", wait_until="networkidle")
-            page.wait_for_timeout(3000)
+        print(f"Logging in as {IG_USER}...")
+        page.goto("https://www.instagram.com/accounts/login/", wait_until="domcontentloaded")
+        page.wait_for_timeout(5000)
 
-            page.fill('input[name="username"]', IG_USER)
-            page.fill('input[name="password"]', IG_PASS)
-            page.click('button[type="submit"]')
-            page.wait_for_timeout(6000)
+        # Dismiss cookie banner if present
+        for btn_text in ["Allow all cookies", "Accept All", "Decline optional cookies", "Only allow essential cookies"]:
+            btn = page.locator(f'button:has-text("{btn_text}")')
+            if btn.count() > 0:
+                btn.first.click()
+                page.wait_for_timeout(1500)
+                break
 
-            if "challenge" in page.url or "two_factor" in page.url:
-                print(f"Blocked by checkpoint/2FA at URL: {page.url}")
-                browser.close()
-                return
-            print("Login step completed.")
+        # Match either classic (name="username") or newer React (name="email" / type="text") login inputs
+        user_input = page.locator('input[name="username"], input[name="email"], input[type="text"]').first
+        pass_input = page.locator('input[name="password"], input[name="pass"], input[type="password"]').first
 
-        print(f"Opening @{TARGET_USERNAME} profile...")
+        if user_input.count() == 0:
+            print(f"Login inputs not found! Page title: '{page.title()}' | URL: {page.url}")
+            page.screenshot(path="debug.png")
+            send_debug_photo("debug.png", f"IG blocked login render on GitHub IP.\nTitle: {page.title()}\nURL: {page.url}")
+            browser.close()
+            return
+
+        user_input.fill(IG_USER)
+        pass_input.fill(IG_PASS)
+        pass_input.press("Enter")
+        page.wait_for_timeout(8000)
+
+        print(f"Post-login URL: {page.url} | Title: {page.title()}")
+        if "accounts/login" in page.url or "challenge" in page.url or "two_factor" in page.url or "suspended" in page.url:
+            page.screenshot(path="debug.png")
+            send_debug_photo("debug.png", f"Login stopped at checkpoint/error.\nURL: {page.url}")
+            browser.close()
+            return
+
+        print(f"Opening @{TARGET_USERNAME} reels...")
         page.goto(f"https://www.instagram.com/{TARGET_USERNAME}/reels/", wait_until="domcontentloaded")
         page.wait_for_timeout(5000)
 
         if "accounts/login" in page.url:
-            print("Redirected to login page—burner credentials failed or hit a checkpoint.")
+            print("Redirected back to login page.")
             browser.close()
             return
 
-        # Scroll down repeatedly to load all Reels/video posts in the DOM
         unchanged_scrolls = 0
         last_count = 0
 
@@ -88,7 +119,7 @@ def main():
 
     sorted_links = sorted(video_links)
     if not sorted_links:
-        print("No video links found. Check if the target profile has Reels or if the account is private.")
+        print("No video links found.")
         return
 
     print(f"Sending {len(sorted_links)} links to Telegram...")
