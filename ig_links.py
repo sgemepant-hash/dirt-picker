@@ -3,6 +3,8 @@ import re
 import subprocess
 import time
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from playwright.sync_api import sync_playwright
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -11,6 +13,16 @@ MAX_LINKS_PER_ACCOUNT = 12
 
 RAW_USERNAMES = os.environ.get("TARGET_USERNAMES") or os.environ.get("TARGET_USERNAME", "")
 USERNAMES = [u.strip().lstrip("@") for u in RAW_USERNAMES.split(",") if u.strip()]
+
+# Persistent HTTP session with connection pooling & automatic retries for Telegram API
+tg_session = requests.Session()
+retry_strategy = Retry(
+    total=5,
+    backoff_factor=2,
+    status_forcelist=[429, 500, 502, 503, 504],
+    allowed_methods=["POST"]
+)
+tg_session.mount("https://", HTTPAdapter(max_retries=retry_strategy))
 
 def rotate_warp():
     print("Rotating Cloudflare WARP IP...")
@@ -26,17 +38,23 @@ def send_message(text):
         "text": text,
         "disable_web_page_preview": True
     }
-    while True:
-        res = requests.post(url, json=payload)
-        if res.status_code == 200:
-            break
-        elif res.status_code == 429:
-            retry_after = res.json().get("parameters", {}).get("retry_after", 5)
-            print(f"Telegram rate limit hit—waiting {retry_after}s...")
-            time.sleep(retry_after + 1)
-        else:
-            print(f"Telegram error: {res.text}")
-            break
+    for attempt in range(1, 6):
+        try:
+            res = tg_session.post(url, json=payload, timeout=15)
+            if res.status_code == 200:
+                return True
+            elif res.status_code == 429:
+                retry_after = res.json().get("parameters", {}).get("retry_after", 5)
+                print(f"Telegram rate limit hit—waiting {retry_after}s...")
+                time.sleep(retry_after + 1)
+            else:
+                print(f"Telegram error ({res.status_code}): {res.text}")
+                time.sleep(2)
+        except requests.exceptions.RequestException as e:
+            print(f"Network reset sending to Telegram (attempt {attempt}/5): {e}")
+            time.sleep(3 * attempt)
+    print(f"Failed to deliver message after 5 attempts: {text}")
+    return False
 
 def scrape_preview_12(browser, username):
     video_links = []
@@ -52,7 +70,6 @@ def scrape_preview_12(browser, username):
             seen.add(full_url)
             video_links.append(full_url)
 
-    # Fresh isolated browser context per account so cookies/storage don't carry over
     context = browser.new_context(
         user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         viewport={"width": 1280, "height": 1400},
@@ -85,7 +102,12 @@ def scrape_preview_12(browser, username):
             break
 
         print(f"[@{username}] Loading no-login preview: {tab_url}")
-        page.goto(tab_url, wait_until="domcontentloaded")
+        try:
+            page.goto(tab_url, wait_until="domcontentloaded", timeout=25000)
+        except Exception as e:
+            print(f"[@{username}] Navigation timeout/error on {tab_url}: {e}")
+            continue
+
         page.wait_for_timeout(4500)
 
         for selector in [
@@ -144,7 +166,6 @@ def main():
 
             links = scrape_preview_12(browser, username)
 
-            # One automatic retry with a fresh WARP IP if Instagram threw a login redirect
             if not links:
                 print(f"[@{username}] 0 links on first try—rotating WARP and retrying once...")
                 rotate_warp()
@@ -159,9 +180,9 @@ def main():
             time.sleep(1.2)
 
             for idx, link in enumerate(links, start=1):
-                send_message(link)
-                total_sent += 1
-                print(f"[@{username}] Sent ({idx}/{len(links)}): {link}")
+                if send_message(link):
+                    total_sent += 1
+                    print(f"[@{username}] Sent ({idx}/{len(links)}): {link}")
                 time.sleep(1.2)
 
         browser.close()
